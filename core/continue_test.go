@@ -651,32 +651,29 @@ func TestContinue_InputGuardrailsDoNotRunOnAContinuedRun(t *testing.T) {
 	}
 }
 
-func TestContinue_ForcedToolChoiceIsResetOnceTheHistoryHasAToolCall(t *testing.T) {
-	// With WithToolChoiceAutoReset, a run sends its forced choice until a
-	// response calls a tool, and auto after. A continued run sends its first
-	// request with the choice the run it continues would have sent.
+func TestContinue_ToolChoiceAppliesAsToANewRun(t *testing.T) {
+	// The forced choice and its auto-reset apply to a continued run as to a
+	// new one, even after a tool call in the history. A caller that knows the
+	// run it continues had reset the choice passes the automatic one.
 	cases := []struct {
-		name    string
-		history []ModelMessage
-		want    string
+		name string
+		opts []RunOption
+		want string
 	}{
-		{"only the user's request", []ModelMessage{continueSent()}, "required"},
-		{"a response that called a tool", historyEndingInToolReturns(), "auto"},
-		{"a response with no tool call", []ModelMessage{
-			continueSent(),
-			continueResponse(TextPart{Content: "not valid"}),
-			continueRequest(RetryPromptPart{Content: "try again", Timestamp: continueTimestamp}),
-		}, "required"},
+		{"forced choice", nil, "required"},
+		{"run settings override", []RunOption{WithRunModelSettings(ModelSettings{ToolChoice: ToolChoiceAuto()})}, "auto"},
 	}
 	for _, tc := range cases {
 		for _, entry := range continueEntries() {
 			t.Run(tc.name+"/"+entry.name, func(t *testing.T) {
+				history := historyEndingInToolReturns()
 				model := NewTestModel(TextResponse("done"))
 				dynamicCalls := 0
 				agent := continueAgent(model, &dynamicCalls,
 					WithToolChoice[string](ToolChoiceRequired()), WithToolChoiceAutoReset[string]())
 
-				if _, err := entry.run(context.Background(), agent, "", WithMessages(tc.history...), WithContinue()); err != nil {
+				opts := append([]RunOption{WithMessages(history...), WithContinue()}, tc.opts...)
+				if _, err := entry.run(context.Background(), agent, "", opts...); err != nil {
 					t.Fatal(err)
 				}
 				calls := model.Calls()
@@ -686,7 +683,7 @@ func TestContinue_ForcedToolChoiceIsResetOnceTheHistoryHasAToolCall(t *testing.T
 				if got := calls[0].Settings.ToolChoice.Mode; got != tc.want {
 					t.Fatalf("first request's tool choice = %q, want %q", got, tc.want)
 				}
-				if !reflect.DeepEqual(calls[0].Messages, tc.history) {
+				if !reflect.DeepEqual(calls[0].Messages, history) {
 					t.Fatalf("model received %#v, want the history unchanged", calls[0].Messages)
 				}
 			})

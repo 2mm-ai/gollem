@@ -35,9 +35,10 @@ var ErrCannotContinue = errors.New("core: cannot continue the run")
 // turn numbers count from zero unless WithSnapshot restores them. The run's
 // prompt, as hooks, tool-prepare functions and Snapshot see it, is the
 // snapshot's prompt with WithSnapshot and empty with WithMessages alone; it
-// is never sent again. With WithToolChoiceAutoReset, the first request's tool
-// choice is already reset if the history holds a response that called a
-// tool, as the run it continues would have sent it.
+// is never sent again. The agent's tool choice and WithToolChoiceAutoReset
+// apply to a continued run as to a new one; a caller that knows the run it
+// continues had already reset the choice passes
+// WithRunModelSettings(ModelSettings{ToolChoice: ToolChoiceAuto()}).
 //
 // WithDeferredResults with a non-empty history takes precedence, as it does
 // without this option: the deferred results are merged, the input guardrails
@@ -69,30 +70,6 @@ func (a *Agent[T]) applyRunInput(ctx context.Context, cfg *runConfig, state *Run
 		return cfg.snapshot.Prompt, nil
 	}
 	return "", nil
-}
-
-// continueSettings returns the settings a continued run starts with. With
-// WithToolChoiceAutoReset, a run resets its tool choice to auto after a
-// response that called a tool; a continued run whose history holds one
-// starts with the choice reset.
-func (a *Agent[T]) continueSettings(cfg *runConfig, messages []ModelMessage, settings *ModelSettings) *ModelSettings {
-	if !cfg.continues(messages) || !a.toolChoiceAutoReset {
-		return settings
-	}
-	if a.toolChoice == nil && (settings == nil || settings.ToolChoice == nil) {
-		return settings
-	}
-	for _, msg := range messages {
-		if resp, ok := msg.(ModelResponse); ok && len(resp.ToolCalls()) > 0 {
-			s := ModelSettings{}
-			if settings != nil {
-				s = *settings
-			}
-			s.ToolChoice = ToolChoiceAuto()
-			return &s
-		}
-	}
-	return settings
 }
 
 // checkContinue reports whether a run can go on from messages as they are.

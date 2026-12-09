@@ -54,7 +54,6 @@ func (a *Agent[T]) initializeRunExecution(ctx context.Context, cfg *runConfig) *
 		s := *a.modelSettings
 		settings = &s
 	}
-	settings = a.continueSettings(cfg, state.messages, settings)
 
 	deps := a.deps
 	if cfg.deps != nil {
