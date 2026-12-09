@@ -454,6 +454,7 @@ type runConfig struct {
 	detach              <-chan struct{}
 	toolState           map[string]any
 	steerQueue          *SteerQueue
+	continueRun         bool
 }
 
 // WithRunDeps sets dependencies available to tools via RunContext.
@@ -561,7 +562,7 @@ func (a *Agent[T]) Run(ctx context.Context, prompt string, opts ...RunOption) (*
 		return nil, err
 	}
 
-	if err := a.bootstrapRunMessages(ctx, state, prompt, deps, cfg.deferredResults, cfg.initialRequestParts); err != nil {
+	if err := a.bootstrapRunMessages(ctx, state, prompt, deps, cfg.deferredResults, cfg.initialRequestParts, cfg.continueRun); err != nil {
 		return nil, err
 	}
 
@@ -641,7 +642,7 @@ func (a *Agent[T]) RunStream(ctx context.Context, prompt string, opts ...RunOpti
 		return nil, err
 	}
 
-	if err := a.bootstrapRunMessages(ctx, state, prompt, deps, cfg.deferredResults, cfg.initialRequestParts); err != nil {
+	if err := a.bootstrapRunMessages(ctx, state, prompt, deps, cfg.deferredResults, cfg.initialRequestParts, cfg.continueRun); err != nil {
 		cfg.steerQueue.close(err)
 		return nil, err
 	}
