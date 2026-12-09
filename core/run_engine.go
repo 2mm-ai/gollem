@@ -91,9 +91,12 @@ func (a *Agent[T]) applyInputGuardrails(ctx context.Context, state *RunState, de
 	return prompt, nil
 }
 
-func (a *Agent[T]) bootstrapRunMessages(ctx context.Context, state *RunState, prompt string, deps any, deferredResults []DeferredToolResult, initialRequestParts []ModelRequestPart) error {
+func (a *Agent[T]) bootstrapRunMessages(ctx context.Context, state *RunState, prompt string, deps any, deferredResults []DeferredToolResult, initialRequestParts []ModelRequestPart, continueRun bool) error {
 	if len(deferredResults) > 0 && len(state.messages) > 0 {
 		injectDeferredResults(state, deferredResults)
+		return nil
+	}
+	if continueRun {
 		return nil
 	}
 

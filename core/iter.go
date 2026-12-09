@@ -45,7 +45,7 @@ func (a *Agent[T]) Iter(ctx context.Context, prompt string, opts ...RunOption) *
 	deps := exec.deps
 
 	var err error
-	prompt, err = a.applyInputGuardrails(ctx, state, deps, prompt, false)
+	prompt, err = a.applyRunInput(ctx, cfg, state, deps, prompt, false)
 	if err != nil {
 		return &AgentRun[T]{
 			done: true,
@@ -53,7 +53,7 @@ func (a *Agent[T]) Iter(ctx context.Context, prompt string, opts ...RunOption) *
 		}
 	}
 
-	if err := a.bootstrapRunMessages(ctx, state, prompt, deps, cfg.deferredResults, cfg.initialRequestParts); err != nil {
+	if err := a.bootstrapRunMessages(ctx, state, prompt, deps, cfg.deferredResults, cfg.initialRequestParts, cfg.continueRun); err != nil {
 		return &AgentRun[T]{
 			done: true,
 			err:  err,
