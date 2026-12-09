@@ -54,6 +54,7 @@ func (a *Agent[T]) initializeRunExecution(ctx context.Context, cfg *runConfig) *
 		s := *a.modelSettings
 		settings = &s
 	}
+	settings = a.continueSettings(cfg, state.messages, settings)
 
 	deps := a.deps
 	if cfg.deps != nil {
@@ -97,7 +98,7 @@ func (a *Agent[T]) bootstrapRunMessages(ctx context.Context, state *RunState, pr
 		return nil
 	}
 	if continueRun {
-		return checkContinue(state.messages, prompt, initialRequestParts)
+		return nil
 	}
 
 	req, err := a.buildInitialRequestWithDynamic(ctx, prompt, state, deps, initialRequestParts)

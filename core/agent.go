@@ -557,7 +557,7 @@ func (a *Agent[T]) Run(ctx context.Context, prompt string, opts ...RunOption) (*
 	deps := exec.deps
 
 	var err error
-	prompt, err = a.applyInputGuardrails(ctx, state, deps, prompt, true)
+	prompt, err = a.applyRunInput(ctx, cfg, state, deps, prompt, true)
 	if err != nil {
 		return nil, err
 	}
@@ -636,7 +636,7 @@ func (a *Agent[T]) RunStream(ctx context.Context, prompt string, opts ...RunOpti
 	deps := exec.deps
 
 	var err error
-	prompt, err = a.applyInputGuardrails(ctx, state, deps, prompt, true)
+	prompt, err = a.applyRunInput(ctx, cfg, state, deps, prompt, true)
 	if err != nil {
 		cfg.steerQueue.close(err)
 		return nil, err

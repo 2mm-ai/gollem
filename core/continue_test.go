@@ -330,6 +330,27 @@ func TestContinue_GoesOnAsANormalRunAfterTheFirstRequest(t *testing.T) {
 	}
 }
 
+// continueCountingHook fails the test on any hook it sees: a refused run fires
+// none.
+func continueCountingHook(t *testing.T) Hook {
+	fired := func(name string) { t.Errorf("hook %s fired, want none", name) }
+	return Hook{
+		OnRunStart:            func(context.Context, *RunContext, string) { fired("OnRunStart") },
+		OnRunEnd:              func(context.Context, *RunContext, []ModelMessage, error) { fired("OnRunEnd") },
+		OnModelRequest:        func(context.Context, *RunContext, []ModelMessage) { fired("OnModelRequest") },
+		OnModelResponse:       func(context.Context, *RunContext, *ModelResponse) { fired("OnModelResponse") },
+		OnToolStart:           func(context.Context, *RunContext, string, string, string) { fired("OnToolStart") },
+		OnToolEnd:             func(context.Context, *RunContext, string, string, string, error) { fired("OnToolEnd") },
+		OnTurnStart:           func(context.Context, *RunContext, int) { fired("OnTurnStart") },
+		OnTurnEnd:             func(context.Context, *RunContext, int, *ModelResponse) { fired("OnTurnEnd") },
+		OnGuardrailEvaluated:  func(context.Context, *RunContext, string, bool, error) { fired("OnGuardrailEvaluated") },
+		OnOutputValidation:    func(context.Context, *RunContext, bool, error) { fired("OnOutputValidation") },
+		OnOutputRepair:        func(context.Context, *RunContext, bool, error) { fired("OnOutputRepair") },
+		OnRunConditionChecked: func(context.Context, *RunContext, bool, string) { fired("OnRunConditionChecked") },
+		OnContextCompaction:   func(context.Context, *RunContext, ContextCompactionStats) { fired("OnContextCompaction") },
+	}
+}
+
 func TestContinue_RefusesAHistoryItCannotContinue(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -349,10 +370,9 @@ func TestContinue_RefusesAHistoryItCannotContinue(t *testing.T) {
 			t.Run(tc.name+"/"+entry.name, func(t *testing.T) {
 				model := NewTestModel(TextResponse("done"))
 				dynamicCalls := 0
-				runStarts := 0
-				agent := continueAgent(model, &dynamicCalls, WithHooks[string](Hook{
-					OnRunStart: func(context.Context, *RunContext, string) { runStarts++ },
-				}))
+				agent := continueAgent(model, &dynamicCalls,
+					WithInputGuardrail[string]("pass", func(_ context.Context, prompt string) (string, error) { return prompt, nil }),
+					WithHooks[string](continueCountingHook(t)))
 				opts := append([]RunOption{WithMessages(tc.history...), WithContinue()}, tc.opts...)
 
 				_, err := entry.run(context.Background(), agent, tc.prompt, opts...)
@@ -362,8 +382,8 @@ func TestContinue_RefusesAHistoryItCannotContinue(t *testing.T) {
 				if n := len(model.Calls()); n != 0 {
 					t.Fatalf("model calls = %d, want 0", n)
 				}
-				if runStarts != 0 || dynamicCalls != 0 {
-					t.Fatalf("OnRunStart fired %d times and the dynamic prompt ran %d times, want 0 and 0", runStarts, dynamicCalls)
+				if dynamicCalls != 0 {
+					t.Fatalf("the dynamic prompt ran %d times, want 0", dynamicCalls)
 				}
 			})
 		}
@@ -472,37 +492,44 @@ func TestContinue_HooksSeeTheContinuedRun(t *testing.T) {
 }
 
 func TestContinue_UsageAndLimitsCountFromThisRun(t *testing.T) {
+	// The history's earlier response carries tokens. The run sends that
+	// history unchanged, and counts only its own requests and tokens.
 	history := historyEndingInToolReturns()
 	earlier := history[1].(ModelResponse)
 	earlier.Usage = Usage{InputTokens: 1000, OutputTokens: 1000}
 	history[1] = earlier
 
-	t.Run("usage", func(t *testing.T) {
-		model := NewTestModel(TextResponse("done"))
-		dynamicCalls := 0
-		agent := continueAgent(model, &dynamicCalls)
-		result, err := agent.Run(context.Background(), "", WithMessages(history...), WithContinue())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if result.Usage.Requests != 1 || result.Usage.InputTokens != 0 || result.Usage.OutputTokens != 0 {
-			t.Fatalf("usage = %+v, want one request and none of the history's tokens", result.Usage)
-		}
-	})
-	t.Run("request limit", func(t *testing.T) {
-		model := NewTestModel(ToolCallResponseWithID("lookup", `{"key":"k"}`, "call_2"), TextResponse("done"))
-		dynamicCalls := 0
-		agent := continueAgent(model, &dynamicCalls)
-		_, err := agent.Run(context.Background(), "", WithMessages(history...), WithContinue(),
-			WithRunUsageLimits(UsageLimits{RequestLimit: IntPtr(1)}))
-		var limitErr *UsageLimitExceeded
-		if !errors.As(err, &limitErr) {
-			t.Fatalf("err = %v, want UsageLimitExceeded on the second request", err)
-		}
-		if n := len(model.Calls()); n != 1 {
-			t.Fatalf("model calls = %d, want 1", n)
-		}
-	})
+	for _, entry := range continueEntries() {
+		t.Run("usage/"+entry.name, func(t *testing.T) {
+			model := NewTestModel(TextResponse("done"))
+			dynamicCalls := 0
+			agent := continueAgent(model, &dynamicCalls)
+			result, err := entry.run(context.Background(), agent, "", WithMessages(history...), WithContinue())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls := model.Calls(); len(calls) != 1 || !reflect.DeepEqual(calls[0].Messages, history) {
+				t.Fatalf("model calls = %#v, want one call with the history unchanged", calls)
+			}
+			if result.Usage.Requests != 1 || result.Usage.InputTokens != 0 || result.Usage.OutputTokens != 0 {
+				t.Fatalf("usage = %+v, want one request and none of the history's tokens", result.Usage)
+			}
+		})
+		t.Run("request limit/"+entry.name, func(t *testing.T) {
+			model := NewTestModel(ToolCallResponseWithID("lookup", `{"key":"k"}`, "call_2"), TextResponse("done"))
+			dynamicCalls := 0
+			agent := continueAgent(model, &dynamicCalls)
+			_, err := entry.run(context.Background(), agent, "", WithMessages(history...), WithContinue(),
+				WithRunUsageLimits(UsageLimits{RequestLimit: IntPtr(1)}))
+			var limitErr *UsageLimitExceeded
+			if !errors.As(err, &limitErr) {
+				t.Fatalf("err = %v, want UsageLimitExceeded on the second request", err)
+			}
+			if calls := model.Calls(); len(calls) != 1 || !reflect.DeepEqual(calls[0].Messages, history) {
+				t.Fatalf("model calls = %#v, want one call with the history unchanged", calls)
+			}
+		})
+	}
 }
 
 func TestContinue_WithSnapshotContinuesTheRunState(t *testing.T) {
@@ -589,5 +616,115 @@ func TestContinue_WithoutTheOptionTheInitialRequestIsStillAdded(t *testing.T) {
 	}
 	if dynamicCalls != 1 {
 		t.Fatalf("dynamic system prompt evaluated %d times, want 1", dynamicCalls)
+	}
+}
+
+func TestContinue_InputGuardrailsDoNotRunOnAContinuedRun(t *testing.T) {
+	// A continued run has no new input: its prompt passed the guardrails in
+	// the run it continues.
+	for _, entry := range continueEntries() {
+		t.Run(entry.name, func(t *testing.T) {
+			history := historyEndingInToolReturns()
+			model := NewTestModel(TextResponse("done"))
+			dynamicCalls := 0
+			guardrailCalls := 0
+			agent := continueAgent(model, &dynamicCalls,
+				WithInputGuardrail[string]("nonempty", func(_ context.Context, prompt string) (string, error) {
+					guardrailCalls++
+					if prompt == "" {
+						return prompt, errors.New("empty prompt")
+					}
+					return prompt, nil
+				}))
+
+			result, err := entry.run(context.Background(), agent, "", WithMessages(history...), WithContinue())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Output != "done" || guardrailCalls != 0 {
+				t.Fatalf("output %q with the guardrail run %d times, want done and 0", result.Output, guardrailCalls)
+			}
+			if calls := model.Calls(); len(calls) != 1 || !reflect.DeepEqual(calls[0].Messages, history) {
+				t.Fatalf("model calls = %#v, want one call with the history unchanged", calls)
+			}
+		})
+	}
+}
+
+func TestContinue_ForcedToolChoiceIsResetOnceTheHistoryHasAToolCall(t *testing.T) {
+	// With WithToolChoiceAutoReset, a run sends its forced choice until a
+	// response calls a tool, and auto after. A continued run sends its first
+	// request with the choice the run it continues would have sent.
+	cases := []struct {
+		name    string
+		history []ModelMessage
+		want    string
+	}{
+		{"only the user's request", []ModelMessage{continueSent()}, "required"},
+		{"a response that called a tool", historyEndingInToolReturns(), "auto"},
+		{"a response with no tool call", []ModelMessage{
+			continueSent(),
+			continueResponse(TextPart{Content: "not valid"}),
+			continueRequest(RetryPromptPart{Content: "try again", Timestamp: continueTimestamp}),
+		}, "required"},
+	}
+	for _, tc := range cases {
+		for _, entry := range continueEntries() {
+			t.Run(tc.name+"/"+entry.name, func(t *testing.T) {
+				model := NewTestModel(TextResponse("done"))
+				dynamicCalls := 0
+				agent := continueAgent(model, &dynamicCalls,
+					WithToolChoice[string](ToolChoiceRequired()), WithToolChoiceAutoReset[string]())
+
+				if _, err := entry.run(context.Background(), agent, "", WithMessages(tc.history...), WithContinue()); err != nil {
+					t.Fatal(err)
+				}
+				calls := model.Calls()
+				if len(calls) != 1 || calls[0].Settings == nil || calls[0].Settings.ToolChoice == nil {
+					t.Fatalf("model calls = %#v, want one call with a tool choice", calls)
+				}
+				if got := calls[0].Settings.ToolChoice.Mode; got != tc.want {
+					t.Fatalf("first request's tool choice = %q, want %q", got, tc.want)
+				}
+				if !reflect.DeepEqual(calls[0].Messages, tc.history) {
+					t.Fatalf("model received %#v, want the history unchanged", calls[0].Messages)
+				}
+			})
+		}
+	}
+}
+
+func TestContinue_FromASnapshotTheRunsPromptIsTheSnapshots(t *testing.T) {
+	// The prompt is what hooks, tool-prepare functions and Snapshot see; it
+	// is never sent again.
+	for _, entry := range continueEntries() {
+		t.Run(entry.name, func(t *testing.T) {
+			snap := &RunSnapshot{Messages: historyEndingInToolReturns(), RunID: "resumed-run", RunStep: 1, Prompt: "what is k?"}
+			model := NewTestModel(TextResponse("done"))
+			dynamicCalls := 0
+			var startPrompts, preparePrompts, snapshotPrompts []string
+			agent := continueAgent(model, &dynamicCalls,
+				WithToolsPrepare[string](func(_ context.Context, rc *RunContext, tools []ToolDefinition) []ToolDefinition {
+					preparePrompts = append(preparePrompts, rc.Prompt)
+					return tools
+				}),
+				WithHooks[string](Hook{
+					OnRunStart: func(_ context.Context, _ *RunContext, prompt string) { startPrompts = append(startPrompts, prompt) },
+					OnTurnEnd: func(_ context.Context, rc *RunContext, _ int, _ *ModelResponse) {
+						snapshotPrompts = append(snapshotPrompts, Snapshot(rc).Prompt)
+					},
+				}))
+
+			if _, err := entry.run(context.Background(), agent, "", WithSnapshot(snap), WithContinue()); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"what is k?"}
+			if !reflect.DeepEqual(startPrompts, want) || !reflect.DeepEqual(preparePrompts, want) || !reflect.DeepEqual(snapshotPrompts, want) {
+				t.Fatalf("prompts at OnRunStart %q, tools prepare %q, Snapshot %q; want %q for each", startPrompts, preparePrompts, snapshotPrompts, want)
+			}
+			if calls := model.Calls(); len(calls) != 1 || !reflect.DeepEqual(calls[0].Messages, snap.Messages) {
+				t.Fatalf("model calls = %#v, want one call with the snapshot's messages unchanged", calls)
+			}
+		})
 	}
 }
