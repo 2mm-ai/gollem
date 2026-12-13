@@ -193,6 +193,9 @@ type ModelResponse struct {
 	ModelName    string
 	FinishReason FinishReason
 	Timestamp    time.Time
+	// Provider is what the provider sent about this response, as it sent it.
+	// Only the OpenAI-compatible streamed responses fill it today.
+	Provider ProviderRecord
 }
 
 func (m ModelResponse) messageKind() string { return "response" }

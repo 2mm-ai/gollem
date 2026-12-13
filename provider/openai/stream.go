@@ -27,6 +27,7 @@ type streamedResponse struct {
 	done         bool
 	terminal     bool
 	streamErr    error // non-nil if server sent an error mid-stream
+	provider     core.ProviderRecord
 
 	// instrumentation receives per-request latency updates; nil = no-op. It is
 	// finalized exactly once (on Close/EOF). The Chat Completions path does not
@@ -181,6 +182,7 @@ func (s *streamedResponse) Next() (core.ModelResponseStreamEvent, error) {
 			}
 			continue
 		}
+		s.keepChunkRecord([]byte(data), &chunk)
 		if chunk.Model != "" {
 			resolved := chunk.Model
 			if s.resolveModel != nil {
@@ -197,6 +199,11 @@ func (s *streamedResponse) Next() (core.ModelResponseStreamEvent, error) {
 			s.modelSeen = true
 		}
 
+		// Update usage if present.
+		if chunk.Usage != nil {
+			s.usage = mapUsage(*chunk.Usage)
+		}
+
 		// Check for error in stream data (sent by some OpenAI-compatible APIs).
 		if chunk.Error != nil {
 			s.done = true
@@ -207,11 +214,6 @@ func (s *streamedResponse) Next() (core.ModelResponseStreamEvent, error) {
 			s.instrumentation.recordError(s.streamErr)
 			s.instrumentation.finish()
 			return nil, s.streamErr
-		}
-
-		// Update usage if present.
-		if chunk.Usage != nil {
-			s.usage = mapUsage(*chunk.Usage)
 		}
 
 		if len(chunk.Choices) == 0 {
@@ -414,6 +416,7 @@ func (s *streamedResponse) Response() *core.ModelResponse {
 		ModelName:    s.model,
 		FinishReason: s.stopReason,
 		Timestamp:    time.Now(),
+		Provider:     s.provider,
 	}
 }
 

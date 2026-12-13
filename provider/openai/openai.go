@@ -717,6 +717,9 @@ func (p *Provider) setHeaders(req *http.Request, ri *requestInstrumentation) err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
+	if id := sessionIDFromContext(req.Context()); id != "" {
+		req.Header.Set("X-Session-Id", id)
+	}
 	if p.hasChatGPTAuth() {
 		if p.chatgptAccountID != "" {
 			req.Header.Set("ChatGPT-Account-ID", p.chatgptAccountID)
