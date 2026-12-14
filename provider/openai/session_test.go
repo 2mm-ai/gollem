@@ -5,7 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/fugue-labs/gollem/core"
@@ -29,28 +29,32 @@ var sessionHeaderCases = []sessionHeaderCase{
 	{name: "responses", useResponses: true, body: responsesStreamBody},
 }
 
-// streamSessionHeader sends one streamed request with ctx and returns the
-// X-Session-Id header the server received and whether it was present.
-func streamSessionHeader(t *testing.T, ctx context.Context, tc sessionHeaderCase) (string, bool) {
-	t.Helper()
-	type seen struct {
-		value   string
-		present bool
-	}
-	got := make(chan seen, 1)
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		values, present := r.Header[http.CanonicalHeaderKey("X-Session-Id")]
-		value := ""
-		if present {
-			value = values[0]
-		}
-		got <- seen{value: value, present: present}
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, tc.body)
-	}))
-	defer ts.Close()
+// recordingTransport answers every request in memory with one streamed body
+// and keeps the last request's headers.
+type recordingTransport struct {
+	body   string
+	header http.Header
+}
 
-	p := New(WithModel("gpt-4o"), WithAPIKey("test-key"), WithBaseURL(ts.URL))
+func (rt *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.header = req.Header.Clone()
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(rt.body)),
+		Request:    req,
+	}, nil
+}
+
+// streamSessionHeader sends one streamed request with ctx from the provider
+// opts build and returns the X-Session-Id header it carried and whether it
+// was present.
+func streamSessionHeader(t *testing.T, ctx context.Context, tc sessionHeaderCase, opts ...Option) (string, bool) {
+	t.Helper()
+	rt := &recordingTransport{body: tc.body}
+	opts = append([]Option{WithModel("gpt-4o"), WithAPIKey("test-key"), WithBaseURL("http://provider.invalid")}, opts...)
+	opts = append(opts, WithHTTPClient(&http.Client{Transport: rt}))
+	p := New(opts...)
 	p.useResponses = tc.useResponses
 	stream, err := p.RequestStream(ctx, []core.ModelMessage{
 		core.ModelRequest{Parts: []core.ModelRequestPart{core.UserPromptPart{Content: "hi"}}},
@@ -62,8 +66,12 @@ func streamSessionHeader(t *testing.T, ctx context.Context, tc sessionHeaderCase
 	if err := drainStream(t, stream); !errors.Is(err, io.EOF) {
 		t.Fatalf("stream ended with %v, want io.EOF", err)
 	}
-	s := <-got
-	return s.value, s.present
+	values, present := rt.header[http.CanonicalHeaderKey("X-Session-Id")]
+	value := ""
+	if present {
+		value = values[0]
+	}
+	return value, present
 }
 
 func TestSessionIDIsSentAsAHeader(t *testing.T) {
@@ -94,5 +102,16 @@ func TestNoSessionIDSendsNoHeader(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestAChatGPTAuthProviderSendsNoSessionHeader(t *testing.T) {
+	ctx := ContextWithSessionID(context.Background(), "turn-42")
+	tc := sessionHeaderCase{name: "responses", useResponses: true, body: responsesStreamBody}
+	if value, present := streamSessionHeader(t, ctx, tc, WithChatGPTAuth("test-token", "acct-1")); present {
+		t.Fatalf("X-Session-Id = %q on a ChatGPT-auth provider, want no header", value)
+	}
+	if value, present := streamSessionHeader(t, ctx, tc); !present || value != "turn-42" {
+		t.Fatalf("X-Session-Id = %q (present %v) on an API-key provider, want turn-42", value, present)
 	}
 }

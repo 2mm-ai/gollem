@@ -175,6 +175,7 @@ func (s *streamedResponse) Next() (core.ModelResponseStreamEvent, error) {
 			return nil, io.EOF
 		}
 
+		s.keepChunkRecord([]byte(data))
 		var chunk apiChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			if strings.HasPrefix(strings.TrimSpace(data), "{") {
@@ -182,7 +183,6 @@ func (s *streamedResponse) Next() (core.ModelResponseStreamEvent, error) {
 			}
 			continue
 		}
-		s.keepChunkRecord([]byte(data), &chunk)
 		if chunk.Model != "" {
 			resolved := chunk.Model
 			if s.resolveModel != nil {

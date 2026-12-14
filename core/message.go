@@ -194,7 +194,7 @@ type ModelResponse struct {
 	FinishReason FinishReason
 	Timestamp    time.Time
 	// Provider is what the provider sent about this response, as it sent it.
-	// Only the OpenAI-compatible streamed responses fill it today.
+	// Only the OpenAI-compatible provider fills it today.
 	Provider ProviderRecord
 }
 

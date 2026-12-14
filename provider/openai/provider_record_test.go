@@ -1,8 +1,12 @@
 package openai
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -224,5 +228,301 @@ func TestResponsesStreamCutAfterCreatedKeepsTheId(t *testing.T) {
 	}
 	if got.Usage != nil {
 		t.Errorf("Provider.Usage = %s, want nil: no usage object arrived", got.Usage)
+	}
+}
+
+func TestTheRecordNamesTheAPIItsUsageCameIn(t *testing.T) {
+	chat := newStreamedResponse(io.NopCloser(strings.NewReader(
+		`data: {"id":"gen-1","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1}}`+"\n\ndata: [DONE]\n\n")), "m")
+	if err := drainStream(t, chat); !errors.Is(err, io.EOF) {
+		t.Fatalf("chat stream ended with %v, want io.EOF", err)
+	}
+	if got := chat.Response().Provider.API; got != core.ProviderAPIChatCompletions {
+		t.Errorf("chat Provider.API = %q, want %q", got, core.ProviderAPIChatCompletions)
+	}
+
+	responses := newResponsesStreamedResponse(io.NopCloser(strings.NewReader(
+		`data: {"type":"response.completed","response":{"id":"resp_1","output":[],"usage":{"input_tokens":1}}}`+"\n\ndata: [DONE]\n\n")), "m")
+	if err := drainStream(t, responses); !errors.Is(err, io.EOF) {
+		t.Fatalf("responses stream ended with %v, want io.EOF", err)
+	}
+	if got := responses.Response().Provider.API; got != core.ProviderAPIResponses {
+		t.Errorf("responses Provider.API = %q, want %q", got, core.ProviderAPIResponses)
+	}
+}
+
+func TestChatChunkWithACountTooLargeKeepsItsRecord(t *testing.T) {
+	const badUsage = `{"prompt_tokens":9223372036854775808,"completion_tokens":5,"cost":0.001}`
+	sse := `data: {"id":"gen-1","model":"provider/model-a","choices":[],"usage":` + badUsage + `,"error":{"message":"upstream failed","type":"server_error"}}
+
+`
+	stream := newStreamedResponse(io.NopCloser(strings.NewReader(sse)), "requested-model")
+	err := drainStream(t, stream)
+	var protocolErr *core.StreamProtocolError
+	if !errors.As(err, &protocolErr) {
+		t.Fatalf("stream ended with %v, want the protocol error it gives today", err)
+	}
+
+	want := core.ProviderRecord{
+		ResponseID: "gen-1",
+		ModelName:  "provider/model-a",
+		Usage:      json.RawMessage(badUsage),
+		API:        core.ProviderAPIChatCompletions,
+	}
+	if got := stream.Response().Provider; !reflect.DeepEqual(got, want) {
+		t.Errorf("Provider = %+v, want %+v", got, want)
+	}
+}
+
+func TestChatChunkWithACacheWriteTooLargeIsStillRead(t *testing.T) {
+	const usage = `{"prompt_tokens":5,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":2,"cache_write_tokens":9223372036854775808}}`
+	sse := `data: {"id":"gen-1","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":` + usage + `}
+
+data: [DONE]
+
+`
+	stream := newStreamedResponse(io.NopCloser(strings.NewReader(sse)), "requested-model")
+	if err := drainStream(t, stream); !errors.Is(err, io.EOF) {
+		t.Fatalf("stream ended with %v, want io.EOF", err)
+	}
+
+	resp := stream.Response()
+	if text := resp.TextContent(); text != "ok" {
+		t.Errorf("text = %q, want ok", text)
+	}
+	want := core.Usage{InputTokens: 5, OutputTokens: 1, CacheReadTokens: 2}
+	if !reflect.DeepEqual(resp.Usage, want) {
+		t.Errorf("Usage = %+v, want %+v: a cache write that does not fit is absent", resp.Usage, want)
+	}
+	if string(resp.Provider.Usage) != usage {
+		t.Errorf("Provider.Usage = %s, want %s", resp.Provider.Usage, usage)
+	}
+}
+
+// bodyTransport answers every request in memory with one status and body.
+type bodyTransport struct {
+	status      int
+	contentType string
+	body        string
+}
+
+func (rt bodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: rt.status,
+		Header:     http.Header{"Content-Type": {rt.contentType}},
+		Body:       io.NopCloser(strings.NewReader(rt.body)),
+		Request:    req,
+	}, nil
+}
+
+// providerAnswering returns a provider whose every request gets rt's answer.
+func providerAnswering(rt http.RoundTripper, useResponses bool) *Provider {
+	p := New(WithModel("gpt-4o"), WithAPIKey("test-key"), WithBaseURL("http://provider.invalid"),
+		WithHTTPClient(&http.Client{Transport: rt}))
+	p.useResponses = useResponses
+	return p
+}
+
+var hiMessages = []core.ModelMessage{
+	core.ModelRequest{Parts: []core.ModelRequestPart{core.UserPromptPart{Content: "hi"}}},
+}
+
+// The usage objects below are spaced and written as no encoder writes them,
+// so a record re-encoded from the typed struct cannot equal them.
+const (
+	wholeChatUsage      = `{"prompt_tokens": 7, "completion_tokens": 2, "cost": 0.230}`
+	wholeResponsesUsage = `{"input_tokens": 7, "output_tokens": 2, "cost": 0.230}`
+	wholeChatBody       = `{"id":"gen-1","model":"provider/model-a","choices":[{"index":0,"message":{"role":"assistant","content":"hey"},"finish_reason":"stop"}],"usage":` + wholeChatUsage + `}`
+	wholeResponsesBody  = `{"id":"resp_1","model":"provider/model-a","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hey"}]}],"usage":` + wholeResponsesUsage + `}`
+)
+
+func TestACompleteJSONResponseCarriesTheRecord(t *testing.T) {
+	chatRecord := core.ProviderRecord{ResponseID: "gen-1", ModelName: "provider/model-a",
+		Usage: json.RawMessage(wholeChatUsage), API: core.ProviderAPIChatCompletions}
+	responsesRecord := core.ProviderRecord{ResponseID: "resp_1", ModelName: "provider/model-a",
+		Usage: json.RawMessage(wholeResponsesUsage), API: core.ProviderAPIResponses}
+
+	cases := []struct {
+		name         string
+		useResponses bool
+		stream       bool
+		body         string
+		want         core.ProviderRecord
+	}{
+		{name: "chat completions request", body: wholeChatBody, want: chatRecord},
+		{name: "responses request", useResponses: true, body: wholeResponsesBody, want: responsesRecord},
+		{name: "responses stream answered with JSON", useResponses: true, stream: true, body: wholeResponsesBody, want: responsesRecord},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := providerAnswering(bodyTransport{status: http.StatusOK, contentType: "application/json", body: tc.body}, tc.useResponses)
+			var resp *core.ModelResponse
+			if tc.stream {
+				stream, err := p.RequestStream(context.Background(), hiMessages, nil, nil)
+				if err != nil {
+					t.Fatalf("RequestStream: %v", err)
+				}
+				defer stream.Close()
+				if err := drainStream(t, stream); !errors.Is(err, io.EOF) {
+					t.Fatalf("stream ended with %v, want io.EOF", err)
+				}
+				resp = stream.Response()
+			} else {
+				var err error
+				if resp, err = p.Request(context.Background(), hiMessages, nil, nil); err != nil {
+					t.Fatalf("Request: %v", err)
+				}
+			}
+			if resp.TextContent() != "hey" || resp.Usage.InputTokens != 7 {
+				t.Fatalf("response = %+v, want text hey and input 7", resp)
+			}
+			if !reflect.DeepEqual(resp.Provider, tc.want) {
+				t.Errorf("Provider = %+v (usage %s), want %+v (usage %s)", resp.Provider, resp.Provider.Usage, tc.want, tc.want.Usage)
+			}
+		})
+	}
+}
+
+func TestResponsesStreamCutAfterAnEarlyEventKeepsItsId(t *testing.T) {
+	for _, eventType := range []string{"response.queued", "response.in_progress"} {
+		t.Run(eventType, func(t *testing.T) {
+			body := io.NopCloser(&errAfterDataReader{
+				data: []byte(`data: {"type":"` + eventType + `","response":{"id":"resp_1","model":"provider/model-a","status":"queued","output":[]}}` + "\n\n"),
+				err:  errors.New("stream error: connection reset by peer"),
+			})
+			stream := newResponsesStreamedResponse(body, "requested-model")
+			err := drainStream(t, stream)
+			if err == nil || errors.Is(err, io.EOF) {
+				t.Fatalf("stream ended with %v, want a read error", err)
+			}
+
+			want := core.ProviderRecord{ResponseID: "resp_1", ModelName: "provider/model-a", API: core.ProviderAPIResponses}
+			if got := stream.Response().Provider; !reflect.DeepEqual(got, want) {
+				t.Errorf("Provider = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// queueTransport answers each request in memory with the next streamed body.
+type queueTransport struct {
+	bodies []string
+}
+
+func (rt *queueTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	body := rt.bodies[0]
+	rt.bodies = rt.bodies[1:]
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}, nil
+}
+
+func TestTwoInterleavedStreamsOfOneProviderKeepTheirOwnRecords(t *testing.T) {
+	chatBody := func(id, usage string) string {
+		return `data: {"id":"` + id + `","model":"provider/model-` + id + `","choices":[{"index":0,"delta":{"content":"Hi"}}]}` + "\n\n" +
+			`data: {"id":"` + id + `","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":` + usage + `}` + "\n\n" +
+			"data: [DONE]\n\n"
+	}
+	responsesBody := func(id, usage string) string {
+		return `data: {"type":"response.created","response":{"id":"` + id + `","model":"provider/model-` + id + `","output":[]}}` + "\n\n" +
+			`data: {"type":"response.output_text.delta","delta":"Hi"}` + "\n\n" +
+			`data: {"type":"response.completed","response":{"id":"` + id + `","model":"provider/model-` + id + `","output":[],"usage":` + usage + `}}` + "\n\n" +
+			"data: [DONE]\n\n"
+	}
+	cases := []struct {
+		name         string
+		useResponses bool
+		body         func(id, usage string) string
+		api          string
+	}{
+		{name: "chat completions", body: chatBody, api: core.ProviderAPIChatCompletions},
+		{name: "responses", useResponses: true, body: responsesBody, api: core.ProviderAPIResponses},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const usageA, usageB = `{"tokens":1}`, `{"tokens":2}`
+			p := providerAnswering(&queueTransport{bodies: []string{tc.body("a", usageA), tc.body("b", usageB)}}, tc.useResponses)
+			a, err := p.RequestStream(context.Background(), hiMessages, nil, nil)
+			if err != nil {
+				t.Fatalf("RequestStream a: %v", err)
+			}
+			defer a.Close()
+			b, err := p.RequestStream(context.Background(), hiMessages, nil, nil)
+			if err != nil {
+				t.Fatalf("RequestStream b: %v", err)
+			}
+			defer b.Close()
+
+			var errA, errB error
+			for errA == nil || errB == nil {
+				if errA == nil {
+					_, errA = a.Next()
+				}
+				if errB == nil {
+					_, errB = b.Next()
+				}
+			}
+			if !errors.Is(errA, io.EOF) || !errors.Is(errB, io.EOF) {
+				t.Fatalf("streams ended with %v and %v, want io.EOF", errA, errB)
+			}
+
+			for _, s := range []struct {
+				stream core.StreamedResponse
+				id     string
+				usage  string
+			}{{a, "a", usageA}, {b, "b", usageB}} {
+				want := core.ProviderRecord{ResponseID: s.id, ModelName: "provider/model-" + s.id, Usage: json.RawMessage(s.usage), API: tc.api}
+				if got := s.stream.Response().Provider; !reflect.DeepEqual(got, want) {
+					t.Errorf("stream %s Provider = %+v (usage %s), want %+v (usage %s)", s.id, got, got.Usage, want, want.Usage)
+				}
+			}
+		})
+	}
+}
+
+func TestAFailedOpenCarriesTheRecordItsBodySent(t *testing.T) {
+	const errorUsage = `{"prompt_tokens": 4, "cost": 0.5}`
+	recordBody := `{"id":"gen-1","model":"m","usage":` + errorUsage + `,"error":{"message":"upstream overloaded","type":"server_error"}}`
+	cases := []struct {
+		name         string
+		useResponses bool
+		stream       bool
+		body         string
+		want         core.ProviderRecord
+	}{
+		{name: "chat completions stream", stream: true, body: recordBody,
+			want: core.ProviderRecord{ResponseID: "gen-1", ModelName: "m", Usage: json.RawMessage(errorUsage), API: core.ProviderAPIChatCompletions}},
+		{name: "chat completions request", body: recordBody,
+			want: core.ProviderRecord{ResponseID: "gen-1", ModelName: "m", Usage: json.RawMessage(errorUsage), API: core.ProviderAPIChatCompletions}},
+		{name: "responses stream", useResponses: true, stream: true, body: recordBody,
+			want: core.ProviderRecord{ResponseID: "gen-1", ModelName: "m", Usage: json.RawMessage(errorUsage), API: core.ProviderAPIResponses}},
+		{name: "responses request", useResponses: true, body: recordBody,
+			want: core.ProviderRecord{ResponseID: "gen-1", ModelName: "m", Usage: json.RawMessage(errorUsage), API: core.ProviderAPIResponses}},
+		{name: "a body that is not JSON", stream: true, body: "upstream unavailable"},
+		{name: "JSON with none of the three", stream: true, body: `{"error":{"message":"upstream overloaded","type":"server_error"}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := providerAnswering(bodyTransport{status: http.StatusServiceUnavailable, contentType: "application/json", body: tc.body}, tc.useResponses)
+			var err error
+			if tc.stream {
+				_, err = p.RequestStream(context.Background(), hiMessages, nil, nil)
+			} else {
+				_, err = p.Request(context.Background(), hiMessages, nil, nil)
+			}
+			var httpErr *core.ModelHTTPError
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("error = %v, want a *core.ModelHTTPError", err)
+			}
+			if httpErr.StatusCode != http.StatusServiceUnavailable || httpErr.Body != classifyProviderError(tc.body) {
+				t.Errorf("status %d body %q, want 503 and the body's classification", httpErr.StatusCode, httpErr.Body)
+			}
+			if !reflect.DeepEqual(httpErr.Provider, tc.want) {
+				t.Errorf("Provider = %+v (usage %s), want %+v (usage %s)", httpErr.Provider, httpErr.Provider.Usage, tc.want, tc.want.Usage)
+			}
+		})
 	}
 }

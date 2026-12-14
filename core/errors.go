@@ -110,6 +110,10 @@ type ModelHTTPError struct {
 	Body       string
 	ModelName  string
 	RetryAfter time.Duration // parsed from Retry-After header, if present
+	// Provider is the record the error body carried at its top level (its
+	// id, model and usage object, as sent), empty when the body was not a
+	// JSON object or carried none of them. It is not part of Error().
+	Provider ProviderRecord
 }
 
 func (e *ModelHTTPError) Error() string {
