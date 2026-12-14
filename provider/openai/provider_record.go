@@ -10,28 +10,47 @@ import (
 )
 
 // recordOf reads the provider's own record from a JSON object: its top-level
-// id, model and usage. Each is decoded on its own, so a value of the wrong
-// shape (or a count too large for an int) loses nothing else. The usage is
-// kept as sent. api is set only when at least one of the three is found.
+// id, model and usage. The object's top-level keys are walked in order and
+// the walk stops at the first value that does not read, so an object cut
+// short (an error body cut at its cap) keeps what came before the cut. Each
+// of the three is decoded on its own, so a value of the wrong shape (or a
+// count too large for an int) loses nothing else. The usage is kept as sent.
+// api is set only when at least one of the three is found.
 func recordOf(data []byte, api string) core.ProviderRecord {
-	var raw struct {
-		ID    json.RawMessage `json:"id"`
-		Model json.RawMessage `json:"model"`
-		Usage json.RawMessage `json:"usage"`
-	}
-	if json.NewDecoder(bytes.NewReader(data)).Decode(&raw) != nil {
+	var rawID, rawModel, rawUsage json.RawMessage
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
 		return core.ProviderRecord{}
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			break
+		}
+		var value json.RawMessage
+		if dec.Decode(&value) != nil {
+			break
+		}
+		name, _ := key.(string)
+		switch {
+		case strings.EqualFold(name, "id"):
+			rawID = value
+		case strings.EqualFold(name, "model"):
+			rawModel = value
+		case strings.EqualFold(name, "usage"):
+			rawUsage = value
+		}
 	}
 	var record core.ProviderRecord
 	var id, model string
-	if json.Unmarshal(raw.ID, &id) == nil {
+	if json.Unmarshal(rawID, &id) == nil {
 		record.ResponseID = id
 	}
-	if json.Unmarshal(raw.Model, &model) == nil {
+	if json.Unmarshal(rawModel, &model) == nil {
 		record.ModelName = strings.TrimSpace(model)
 	}
-	if len(raw.Usage) > 0 && string(raw.Usage) != "null" {
-		record.Usage = raw.Usage
+	if len(rawUsage) > 0 && string(rawUsage) != "null" {
+		record.Usage = rawUsage
 	}
 	if record.ResponseID != "" || record.ModelName != "" || record.Usage != nil {
 		record.API = api
@@ -91,38 +110,56 @@ func (s *streamedResponse) keepChunkRecord(data []byte) {
 }
 
 // keepEventRecord keeps what a Responses event's response object says about
-// the provider's own record of the response: its id, the model it names, and
-// its usage object as sent. Only the events that carry the response object
-// are read. A failed response's usage is also kept as the stream's usage, as
-// an incomplete response's is.
+// the provider's own record of the response, as keepResponsesEventRecord
+// does. A failed response's usage is also kept as the stream's usage, as an
+// incomplete response's is.
 func (s *responsesStreamedResponse) keepEventRecord(event *responsesStreamEvent) {
+	usage := keepResponsesEventRecord(&s.provider, event)
+	if usage == nil || event.Type != "response.failed" {
+		return
+	}
+	var counts responsesUsage
+	if json.Unmarshal(usage, &counts) == nil {
+		s.usage = mapResponsesUsage(counts)
+	}
+}
+
+// keepSSEEventRecord keeps into record what one data line of a Responses SSE
+// body says about the provider's own record, as the streamed path does.
+func keepSSEEventRecord(record *core.ProviderRecord, data string) {
+	var event responsesStreamEvent
+	if json.Unmarshal([]byte(data), &event) == nil {
+		keepResponsesEventRecord(record, &event)
+	}
+}
+
+// keepResponsesEventRecord keeps into record what a Responses event's
+// response object says about the provider's own record of the response: its
+// id, the model it names, and its usage object as sent. Only the events that
+// carry the response object are read. It returns the usage object the event
+// carried, nil when it carried none.
+func keepResponsesEventRecord(record *core.ProviderRecord, event *responsesStreamEvent) json.RawMessage {
 	switch event.Type {
 	case "response.created", "response.queued", "response.in_progress",
 		"response.completed", "response.done", "response.incomplete",
 		"response.failed":
 	default:
-		return
+		return nil
 	}
-	record := recordOf(event.Response, core.ProviderAPIResponses)
-	if record.ResponseID != "" {
-		s.provider.ResponseID = record.ResponseID
+	read := recordOf(event.Response, core.ProviderAPIResponses)
+	if read.ResponseID != "" {
+		record.ResponseID = read.ResponseID
 	}
-	if record.ModelName != "" {
-		s.provider.ModelName = record.ModelName
+	if read.ModelName != "" {
+		record.ModelName = read.ModelName
 	}
-	if record.API != "" {
-		s.provider.API = record.API
+	if read.API != "" {
+		record.API = read.API
 	}
-	if record.Usage == nil {
-		return
+	if read.Usage != nil {
+		record.Usage = read.Usage
 	}
-	s.provider.Usage = record.Usage
-	if event.Type == "response.failed" {
-		var usage responsesUsage
-		if json.Unmarshal(record.Usage, &usage) == nil {
-			s.usage = mapResponsesUsage(usage)
-		}
-	}
+	return read.Usage
 }
 
 // optionalCount is a token count that never fails the decode around it: a

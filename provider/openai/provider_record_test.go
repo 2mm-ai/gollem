@@ -526,3 +526,89 @@ func TestAFailedOpenCarriesTheRecordItsBodySent(t *testing.T) {
 		})
 	}
 }
+
+func TestAnErrorBodyCutAtTheCapKeepsTheRecordReadBeforeTheCut(t *testing.T) {
+	const errorUsage = `{"prompt_tokens": 4, "cost": 0.5}`
+	longDetail := strings.Repeat("x", maxProviderErrorBodyBytes)
+	cases := []struct {
+		name string
+		body string
+		want core.ProviderRecord
+	}{
+		{name: "the three before a detail that is cut",
+			body: `{"id":"gen-1","model":"m","usage":` + errorUsage + `,"error":{"message":"upstream overloaded","detail":"` + longDetail + `"}}`,
+			want: core.ProviderRecord{ResponseID: "gen-1", ModelName: "m", Usage: json.RawMessage(errorUsage), API: core.ProviderAPIChatCompletions}},
+		{name: "usage after the cut",
+			body: `{"id":"gen-1","error":{"message":"upstream overloaded","detail":"` + longDetail + `"},"usage":` + errorUsage + `}`,
+			want: core.ProviderRecord{ResponseID: "gen-1", API: core.ProviderAPIChatCompletions}},
+		{name: "a complete body",
+			body: `{"id":"gen-1","model":"m","usage":` + errorUsage + `,"error":{"message":"upstream overloaded"}}`,
+			want: core.ProviderRecord{ResponseID: "gen-1", ModelName: "m", Usage: json.RawMessage(errorUsage), API: core.ProviderAPIChatCompletions}},
+		{name: "a cut body that is not an object", body: `["gen-1","` + longDetail + `"]`},
+		{name: "a body that is not an object", body: `"gen-1"`},
+		{name: "an empty body", body: ``},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			classification, record := readProviderErrorRecord(strings.NewReader(tc.body), chatCompletionsEndpoint)
+			if want := readProviderErrorClassification(strings.NewReader(tc.body)); classification != want {
+				t.Errorf("classification = %q, want %q", classification, want)
+			}
+			if !reflect.DeepEqual(record, tc.want) {
+				t.Errorf("record = %+v (usage %s), want %+v (usage %s)", record, record.Usage, tc.want, tc.want.Usage)
+			}
+		})
+	}
+
+	t.Run("through a failed open", func(t *testing.T) {
+		body := cases[0].body
+		p := providerAnswering(bodyTransport{status: http.StatusServiceUnavailable, contentType: "application/json", body: body}, false)
+		_, err := p.RequestStream(context.Background(), hiMessages, nil, nil)
+		var httpErr *core.ModelHTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v, want a *core.ModelHTTPError", err)
+		}
+		if !strings.HasSuffix(httpErr.Body, ",response_too_large") {
+			t.Errorf("Body = %q, want the classification of a body over the cap", httpErr.Body)
+		}
+		if !reflect.DeepEqual(httpErr.Provider, cases[0].want) {
+			t.Errorf("Provider = %+v (usage %s), want %+v", httpErr.Provider, httpErr.Provider.Usage, cases[0].want)
+		}
+	})
+}
+
+func TestANonStreamedChatGPTAuthResponsesCallCarriesTheRecord(t *testing.T) {
+	const usage = `{"input_tokens": 7, "cost": 0.230}`
+	sse := `data: {"type":"response.created","response":{"id":"resp_1","model":"provider/model-a","status":"in_progress","output":[]}}` + "\n\n" +
+		`data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hey"}]}}` + "\n\n" +
+		`data: {"type":"response.completed","response":{"id":"resp_1","model":"provider/model-a","status":"completed","output":[],"usage":` + usage + `}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	p := New(WithChatGPTAuth("test-token", "test-account"), WithModel("gpt-4o"),
+		WithBaseURL("http://provider.invalid/chatgpt.com"),
+		WithHTTPClient(&http.Client{Transport: bodyTransport{status: http.StatusOK, contentType: "text/event-stream", body: sse}}))
+	p.useResponses = true
+
+	resp, err := p.Request(context.Background(), hiMessages, nil, nil)
+	if err != nil {
+		t.Fatalf("Request: %v", err)
+	}
+	if resp.TextContent() != "hey" || resp.Usage.InputTokens != 7 {
+		t.Errorf("text %q input %d, want hey and 7", resp.TextContent(), resp.Usage.InputTokens)
+	}
+	want := core.ProviderRecord{ResponseID: "resp_1", ModelName: "provider/model-a", Usage: json.RawMessage(usage), API: core.ProviderAPIResponses}
+	if !reflect.DeepEqual(resp.Provider, want) {
+		t.Errorf("Provider = %+v (usage %s), want %+v (usage %s)", resp.Provider, resp.Provider.Usage, want, want.Usage)
+	}
+
+	// The streamed call reads the same events into the same record.
+	stream, err := p.RequestStream(context.Background(), hiMessages, nil, nil)
+	if err != nil {
+		t.Fatalf("RequestStream: %v", err)
+	}
+	if err := drainStream(t, stream); !errors.Is(err, io.EOF) {
+		t.Fatalf("stream ended with %v, want io.EOF", err)
+	}
+	if got := stream.Response().Provider; !reflect.DeepEqual(got, resp.Provider) {
+		t.Errorf("streamed Provider = %+v, non-streamed %+v", got, resp.Provider)
+	}
+}
