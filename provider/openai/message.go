@@ -142,8 +142,9 @@ type apiUsage struct {
 }
 
 type apiPromptTokensDetails struct {
-	CachedTokens int `json:"cached_tokens"`
-	AudioTokens  int `json:"audio_tokens,omitempty"`
+	CachedTokens     int           `json:"cached_tokens"`
+	CacheWriteTokens optionalCount `json:"cache_write_tokens"`
+	AudioTokens      int           `json:"audio_tokens,omitempty"`
 }
 
 type apiCompletionDetails struct {
@@ -507,6 +508,9 @@ func mapUsage(u apiUsage) core.Usage {
 	}
 	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > 0 {
 		usage.CacheReadTokens = u.PromptTokensDetails.CachedTokens
+	}
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CacheWriteTokens > 0 {
+		usage.CacheWriteTokens = int(u.PromptTokensDetails.CacheWriteTokens)
 	}
 	if u.CompletionTokensDetails != nil && u.CompletionTokensDetails.ReasoningTokens > 0 {
 		usage.Details = map[string]int{

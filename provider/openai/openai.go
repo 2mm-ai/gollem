@@ -508,7 +508,8 @@ func (p *Provider) Request(ctx context.Context, messages []core.ModelMessage, se
 	defer resp.Body.Close()
 
 	var apiResp apiResponse
-	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+	record, err := decodeWithRecord(resp.Body, &apiResp, core.ProviderAPIChatCompletions)
+	if err != nil {
 		ri.recordError(err)
 		return nil, fmt.Errorf("openai: failed to decode response: %w", err)
 	}
@@ -518,7 +519,9 @@ func (p *Provider) Request(ctx context.Context, messages []core.ModelMessage, se
 		ri.recordError(err)
 		return nil, err
 	}
-	return parseResponse(&apiResp, responseModel), nil
+	parsed := parseResponse(&apiResp, responseModel)
+	parsed.Provider = record
+	return parsed, nil
 }
 
 // RequestStream sends messages and returns a streaming response.
@@ -617,11 +620,12 @@ func (p *Provider) doRequest(ctx context.Context, endpoint string, body []byte, 
 		return resp, nil
 	}
 
-	classification := readProviderErrorClassification(resp.Body)
+	classification, record := readProviderErrorRecord(resp.Body, endpoint)
 	resp.Body.Close()
 	ri.classifyHTTPResponse(resp.StatusCode, classification)
 
 	httpErr := sanitizedProviderHTTPError("openai API error", resp.StatusCode, classification, p.model)
+	httpErr.Provider = record
 
 	// Parse Retry-After header for 429 responses so the model-level
 	// retry (modelutil.RetryModel) can use appropriate backoff.
@@ -717,6 +721,7 @@ func (p *Provider) setHeaders(req *http.Request, ri *requestInstrumentation) err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
+	p.setSessionHeader(req)
 	if p.hasChatGPTAuth() {
 		if p.chatgptAccountID != "" {
 			req.Header.Set("ChatGPT-Account-ID", p.chatgptAccountID)

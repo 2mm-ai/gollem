@@ -41,6 +41,7 @@ type responsesStreamedResponse struct {
 	done       bool
 	terminal   bool
 	streamErr  error // non-nil if server sent an error mid-stream
+	provider   core.ProviderRecord
 
 	// instrumentation receives per-request latency updates; nil = no-op. It is
 	// finalized exactly once on terminal/done/error.
@@ -147,6 +148,7 @@ func (s *responsesStreamedResponse) Next() (core.ModelResponseStreamEvent, error
 			continue
 		}
 		s.instrumentation.recordFirstEvent()
+		s.keepEventRecord(&event)
 		if err := s.validateEventModelIdentity(&event); err != nil {
 			return s.failStream(err)
 		}
@@ -610,6 +612,7 @@ func (s *responsesStreamedResponse) Response() *core.ModelResponse {
 		ModelName:    s.model,
 		FinishReason: s.stopReason,
 		Timestamp:    time.Now(),
+		Provider:     s.provider,
 	}
 }
 

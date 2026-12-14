@@ -263,7 +263,8 @@ func (p *Provider) requestStreamViaResponses(ctx context.Context, messages []cor
 	if !strings.Contains(ct, "text/event-stream") && !p.isChatGPTEndpoint() {
 		defer resp.Body.Close()
 		var apiResp responsesAPIResponse
-		if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+		record, err := decodeWithRecord(resp.Body, &apiResp, core.ProviderAPIResponses)
+		if err != nil {
 			ri.recordError(err)
 			ri.finish()
 			return nil, fmt.Errorf("openai: failed to decode responses API response: %w", err)
@@ -274,6 +275,7 @@ func (p *Provider) requestStreamViaResponses(ctx context.Context, messages []cor
 			ri.finish()
 			return nil, bindErr
 		}
+		bound.Provider = record
 		ri.recordTerminal()
 		return &prebuiltResponsesStream{response: bound, instrumentation: ri}, nil
 	}
@@ -462,7 +464,8 @@ func (p *Provider) requestViaResponsesHTTP(ctx context.Context, req *responsesRe
 	}
 
 	var apiResp responsesAPIResponse
-	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+	record, err := decodeWithRecord(resp.Body, &apiResp, core.ProviderAPIResponses)
+	if err != nil {
 		ri.recordError(err)
 		return nil, fmt.Errorf("openai: failed to decode responses API response: %w", err)
 	}
@@ -472,6 +475,7 @@ func (p *Provider) requestViaResponsesHTTP(ctx context.Context, req *responsesRe
 		ri.recordError(err)
 		return nil, err
 	}
+	bound.Provider = record
 	return bound, nil
 }
 
@@ -496,6 +500,7 @@ func (p *Provider) parseSSEResponses(resp *http.Response, ri *requestInstrumenta
 	// response.failed / response.incomplete outcome so we can record it in the
 	// trace (terminal timing + classification) before translating it to an error.
 	var terminalFailure string
+	var record core.ProviderRecord
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data: ") {
@@ -505,6 +510,7 @@ func (p *Provider) parseSSEResponses(resp *http.Response, ri *requestInstrumenta
 		if data == "[DONE]" {
 			break
 		}
+		keepSSEEventRecord(&record, data)
 		var event struct {
 			Type     string               `json:"type"`
 			Response responsesAPIResponse `json:"response,omitempty"`
@@ -578,6 +584,7 @@ func (p *Provider) parseSSEResponses(resp *http.Response, ri *requestInstrumenta
 		ri.recordError(err)
 		return nil, err
 	}
+	result.Provider = record
 	return result, nil
 }
 
